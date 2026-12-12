@@ -79,6 +79,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -114,6 +117,7 @@ import com.example.model.AccountStatus
 import com.example.model.CheckFilter
 import com.example.model.CheckSpeed
 import com.example.model.ConcurrencyMode
+import com.example.model.SocialPlatform
 import com.example.model.UsernameCheckItem
 import com.example.model.UsernameParser
 import com.example.ui.theme.LocalStatusColors
@@ -188,9 +192,13 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
         }
     }
 
-    val pendingParsedCount = remember(uiState.rawInput, uiState.items) {
-        val existingLower = uiState.items.map { it.username.lowercase() }.toSet()
-        UsernameParser.parseBatch(uiState.rawInput, existingLower).size
+    val pendingParsedCount = remember(uiState.rawInput, uiState.selectedPlatform, uiState.items) {
+        val existingKeys = uiState.items.map { "${it.platform.name}:${it.username.lowercase()}" }.toSet()
+        UsernameParser.parseBatchTargets(
+            rawInput = uiState.rawInput,
+            defaultPlatform = uiState.selectedPlatform,
+            existingKeys = existingKeys,
+        ).size
     }
 
     Scaffold(
@@ -238,7 +246,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                 style = MaterialTheme.typography.titleLarge,
                             )
                             Text(
-                                text = "Fast x.com/username verifier",
+                                text = "Fast X & Instagram verifier",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -330,10 +338,12 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                             item {
                                 UsernameInputCard(
                                     rawInput = uiState.rawInput,
+                                    selectedPlatform = uiState.selectedPlatform,
                                     pendingCount = pendingParsedCount,
                                     isRunning = uiState.isRunning,
                                     selectedSpeed = uiState.selectedSpeed,
                                     concurrencyMode = uiState.concurrencyMode,
+                                    onPlatformSelect = viewModel::selectPlatform,
                                     onInputChange = viewModel::onRawInputChanged,
                                     onPasteClick = {
                                         val pasted = readFromClipboard(context)
@@ -404,10 +414,12 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                         item {
                             UsernameInputCard(
                                 rawInput = uiState.rawInput,
+                                selectedPlatform = uiState.selectedPlatform,
                                 pendingCount = pendingParsedCount,
                                 isRunning = uiState.isRunning,
                                 selectedSpeed = uiState.selectedSpeed,
                                 concurrencyMode = uiState.concurrencyMode,
+                                onPlatformSelect = viewModel::selectPlatform,
                                 onInputChange = viewModel::onRawInputChanged,
                                 onPasteClick = {
                                     val pasted = readFromClipboard(context)
@@ -607,13 +619,16 @@ private fun LiveWebEngineHost(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun UsernameInputCard(
     rawInput: String,
+    selectedPlatform: SocialPlatform,
     pendingCount: Int,
     isRunning: Boolean,
     selectedSpeed: CheckSpeed,
     concurrencyMode: ConcurrencyMode,
+    onPlatformSelect: (SocialPlatform) -> Unit,
     onInputChange: (String) -> Unit,
     onPasteClick: () -> Unit,
     onImportClick: () -> Unit,
@@ -643,11 +658,11 @@ private fun UsernameInputCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "X Usernames",
+                        text = "${selectedPlatform.displayName} Usernames",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Enter 1 or unlimited usernames — checks ${concurrencyMode.workers} at a time",
+                        text = "Checks ${selectedPlatform.domain}/username (${concurrencyMode.workers} at a time)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -667,6 +682,33 @@ private fun UsernameInputCard(
                 }
             }
 
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                SocialPlatform.entries.forEachIndexed { index, platform ->
+                    SegmentedButton(
+                        selected = selectedPlatform == platform,
+                        onClick = { onPlatformSelect(platform) },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = SocialPlatform.entries.size,
+                        ),
+                        modifier = Modifier.testTag("platform_chip_${platform.name.lowercase()}"),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                    ) {
+                        Text(
+                            text = "${platform.displayName} (${platform.domain})",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = rawInput,
                 onValueChange = onInputChange,
@@ -677,8 +719,12 @@ private fun UsernameInputCard(
                 maxLines = 6,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = MonoFontFamily),
                 placeholder = {
+                    val placeholderText = when (selectedPlatform) {
+                        SocialPlatform.X -> "elonmusk\ndjiddugdvs\n@jack, x.com/nasa"
+                        SocialPlatform.INSTAGRAM -> "rajeexv.nazarre\ninstagram\n@natgeo, instagram.com/nasa"
+                    }
                     Text(
-                        text = "elonmusk\ndjiddugdvs\n@jack, x.com/nasa",
+                        text = placeholderText,
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                     )
@@ -1142,22 +1188,38 @@ private fun UsernameResultRow(
                 )
             }
 
-            // Username + x.com/username link + status detail
+            // Username + platform url link + status detail
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            text = item.platform.shortLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                    Text(
+                        text = "@${item.username}",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
-                    text = "@${item.username}",
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "x.com/${item.username}",
+                    text = item.displayUrl,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
@@ -1444,11 +1506,11 @@ private fun EmptyQueueStateCard() {
                 }
             }
             Text(
-                text = "Ready for Serial Check",
+                text = "Ready for Fast Check",
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = "Paste one or hundreds of X usernames above, or import a .txt file. Each handle automatically builds x.com/username, checks existence serially, and shows ✓ or ✗. Tap any row to view the live x.com profile page.",
+                text = "Choose X or Instagram above, paste one or hundreds of usernames, or import a .txt file. Each handle checks x.com/username or instagram.com/username and shows ✓ or ✗. Tap any row to view the live profile page.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

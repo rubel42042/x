@@ -13,6 +13,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.model.AccountStatus
+import com.example.model.SocialPlatform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -100,7 +101,10 @@ class XAccountWebViewEngine(context: Context) {
                               var dialogs = document.querySelectorAll('[role="dialog"], [data-testid="sheetDialog"]');
                               for (var i = 0; i < dialogs.length; i++) {
                                 var t = (dialogs[i].innerText || "").toLowerCase();
-                                if (t.indexOf("get the full app") !== -1 || t.indexOf("open x") !== -1) {
+                                if (t.indexOf("get the full app") !== -1 ||
+                                    t.indexOf("open x") !== -1 ||
+                                    t.indexOf("open app") !== -1 ||
+                                    t.indexOf("get the instagram app") !== -1) {
                                   var btn = dialogs[i].querySelector('[aria-label="Close"], [data-testid="app-bar-close"]');
                                   if (btn) { try { btn.click(); } catch(_) {} }
                                   dialogs[i].style.display = "none";
@@ -141,10 +145,14 @@ class XAccountWebViewEngine(context: Context) {
 
     suspend fun checkAccount(
         username: String,
+        platform: SocialPlatform = SocialPlatform.X,
         takenHint: Boolean = false,
-        timeoutMs: Long = 7_500L,
+        timeoutMs: Long = 8_000L,
     ): CheckProbeResult = mutex.withLock {
-        val targetUrl = "https://x.com/$username"
+        val targetUrl = when (platform) {
+            SocialPlatform.X -> "https://x.com/$username"
+            SocialPlatform.INSTAGRAM -> "https://www.instagram.com/$username/"
+        }
 
         withContext(Dispatchers.Main) {
             pageStarted = false
@@ -161,7 +169,7 @@ class XAccountWebViewEngine(context: Context) {
         }
 
         val startTime = System.currentTimeMillis()
-        delay(450L)
+        delay(500L)
 
         var loginWallSeenCount = 0
 
@@ -172,10 +180,12 @@ class XAccountWebViewEngine(context: Context) {
             }
 
             if (pageStarted || pageFinished) {
-                val probe = evaluateDom(username)
+                val probe = when (platform) {
+                    SocialPlatform.X -> evaluateXDom(username)
+                    SocialPlatform.INSTAGRAM -> evaluateInstagramDom(username)
+                }
                 when {
                     probe.detail == "__UNABLE_TO_SHOW__" -> {
-                        // Clear guest cookies so subsequent checks aren't stuck on X's guest block
                         withContext(Dispatchers.Main) {
                             CookieManager.getInstance().removeAllCookies(null)
                             CookieManager.getInstance().flush()
@@ -207,7 +217,8 @@ class XAccountWebViewEngine(context: Context) {
                             return@withLock if (takenHint) {
                                 CheckProbeResult(AccountStatus.EXISTS, "Account exists (login required to view)")
                             } else {
-                                CheckProbeResult(AccountStatus.ERROR, "X requested login — tap to view")
+                                val site = if (platform == SocialPlatform.X) "X" else "Instagram"
+                                CheckProbeResult(AccountStatus.ERROR, "$site requested login — tap to view")
                             }
                         }
                     }
@@ -220,9 +231,10 @@ class XAccountWebViewEngine(context: Context) {
         return@withLock if (takenHint) {
             CheckProbeResult(AccountStatus.EXISTS, "Account exists (restricted view)")
         } else {
+            val shortHost = "${platform.domain}/$username"
             CheckProbeResult(
                 status = AccountStatus.ERROR,
-                detail = "Timed out loading x.com/$username"
+                detail = "Timed out loading $shortHost"
             )
         }
     }
@@ -238,7 +250,7 @@ class XAccountWebViewEngine(context: Context) {
         webView.destroy()
     }
 
-    private suspend fun evaluateDom(targetUsername: String): CheckProbeResult =
+    private suspend fun evaluateXDom(targetUsername: String): CheckProbeResult =
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 val escapedUser = JSONObject.quote("@${targetUsername.lowercase()}")
@@ -277,13 +289,11 @@ class XAccountWebViewEngine(context: Context) {
                           }
                         }
 
-                        // Unhide main content behind dismissed modal
                         var hiddenEls = document.querySelectorAll('#react-root [aria-hidden="true"]');
                         for (var k = 0; k < hiddenEls.length; k++) {
                           hiddenEls[k].removeAttribute("aria-hidden");
                         }
 
-                        // Re-read body text after dismissing any overlay
                         bodyText = document.body ? (document.body.innerText || "") : "";
                         lowerText = bodyText.toLowerCase();
 
@@ -352,8 +362,91 @@ class XAccountWebViewEngine(context: Context) {
 
                 webView.evaluateJavascript(script) { raw ->
                     if (!cont.isActive) return@evaluateJavascript
-                    val parsed = parseProbeResponse(raw)
-                    cont.resume(parsed)
+                    cont.resume(parseProbeResponse(raw))
+                }
+            }
+        }
+
+    private suspend fun evaluateInstagramDom(targetUsername: String): CheckProbeResult =
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val escapedHandleOnly = JSONObject.quote(targetUsername.lowercase())
+                val escapedAtHandle = JSONObject.quote("@${targetUsername.lowercase()}")
+                val script = """
+                    (function() {
+                      try {
+                        var href = (window.location.href || "").toLowerCase();
+                        if (!href || href === "about:blank") {
+                          return JSON.stringify({ status: "LOADING", detail: "Navigating" });
+                        }
+                        var path = (window.location.pathname || "").toLowerCase();
+                        var title = (document.title || "").toLowerCase();
+                        var bodyText = document.body ? (document.body.innerText || "") : "";
+                        var lowerText = bodyText.toLowerCase();
+
+                        if (!bodyText || bodyText.trim().length < 5) {
+                          return JSON.stringify({ status: "LOADING", detail: "Rendering" });
+                        }
+
+                        // Dismiss cookie / app-upsell / login modal overlays blocking profile view
+                        var dialogs = document.querySelectorAll('[role="dialog"]');
+                        for (var i = 0; i < dialogs.length; i++) {
+                          var dlg = dialogs[i];
+                          var dlgText = (dlg.innerText || "").toLowerCase();
+                          if (dlgText.indexOf("get the instagram app") !== -1 ||
+                              dlgText.indexOf("open app") !== -1 ||
+                              dlgText.indexOf("allow all cookies") !== -1 ||
+                              dlgText.indexOf("decline optional cookies") !== -1 ||
+                              dlgText.indexOf("log in to instagram") !== -1 ||
+                              dlgText.indexOf("see more from") !== -1) {
+                            var closeBtn = dlg.querySelector('[aria-label="Close"], button[aria-label*="Close" i]');
+                            if (closeBtn) { try { closeBtn.click(); } catch(_) {} }
+                            dlg.style.display = "none";
+                            try { dlg.remove(); } catch(_) {}
+                          }
+                        }
+
+                        bodyText = document.body ? (document.body.innerText || "") : "";
+                        lowerText = bodyText.toLowerCase();
+
+                        if (lowerText.indexOf("sorry, this page isn\u2019t available") !== -1 ||
+                            lowerText.indexOf("sorry, this page isn't available") !== -1 ||
+                            lowerText.indexOf("page isn\u2019t available") !== -1 ||
+                            lowerText.indexOf("page isn't available") !== -1 ||
+                            lowerText.indexOf("the link you followed may be broken") !== -1 ||
+                            title.indexOf("page not found") !== -1) {
+                          return JSON.stringify({ status: "NOT_FOUND", detail: "Sorry, this page isn't available" });
+                        }
+
+                        if (path.indexOf("/accounts/login") !== -1) {
+                          return JSON.stringify({ status: "LOGIN_WALL", detail: "__LOGIN_WALL__" });
+                        }
+
+                        var targetHandle = $escapedHandleOnly;
+                        var targetAt = $escapedAtHandle;
+                        var onTargetPath = path.indexOf("/" + targetHandle) === 0;
+                        var hasFollowersAndFollowing =
+                            lowerText.indexOf("followers") !== -1 &&
+                            lowerText.indexOf("following") !== -1;
+                        var hasPrivateNotice = lowerText.indexOf("this account is private") !== -1;
+                        var hasHeader = !!document.querySelector('main header, section main header');
+                        var hasHandleInTitle = title.indexOf(targetAt) !== -1 || title.indexOf(targetHandle) !== -1;
+
+                        if (onTargetPath && (hasFollowersAndFollowing || hasPrivateNotice || (hasHeader && hasHandleInTitle))) {
+                          var detailMsg = hasPrivateNotice ? "Private account • Account exists" : "Account exists";
+                          return JSON.stringify({ status: "EXISTS", detail: detailMsg });
+                        }
+
+                        return JSON.stringify({ status: "LOADING", detail: "Waiting for Instagram" });
+                      } catch (e) {
+                        return JSON.stringify({ status: "LOADING", detail: "" });
+                      }
+                    })();
+                """.trimIndent()
+
+                webView.evaluateJavascript(script) { raw ->
+                    if (!cont.isActive) return@evaluateJavascript
+                    cont.resume(parseProbeResponse(raw))
                 }
             }
         }

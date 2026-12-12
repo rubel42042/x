@@ -10,6 +10,8 @@ import com.example.model.AccountStatus
 import com.example.model.CheckFilter
 import com.example.model.CheckSpeed
 import com.example.model.ConcurrencyMode
+import com.example.model.ParsedTarget
+import com.example.model.SocialPlatform
 import com.example.model.UsernameCheckItem
 import com.example.model.UsernameParser
 import kotlinx.coroutines.CancellationException
@@ -31,6 +33,7 @@ import java.util.UUID
 
 data class CheckerUiState(
     val rawInput: String = "",
+    val selectedPlatform: SocialPlatform = SocialPlatform.X,
     val items: List<UsernameCheckItem> = emptyList(),
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
@@ -107,19 +110,27 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(rawInput = value) }
     }
 
+    fun selectPlatform(platform: SocialPlatform) {
+        _uiState.update { it.copy(selectedPlatform = platform) }
+    }
+
     fun enqueueFromInputAndStart(startImmediately: Boolean = true) {
-        val raw = _uiState.value.rawInput
-        val existingLower = _uiState.value.items.map { it.username.lowercase() }.toSet()
-        val parsed = UsernameParser.parseBatch(raw, existingLower)
+        val state = _uiState.value
+        val existingKeys = state.items.map { "${it.platform.name}:${it.username.lowercase()}" }.toSet()
+        val parsed = UsernameParser.parseBatchTargets(
+            rawInput = state.rawInput,
+            defaultPlatform = state.selectedPlatform,
+            existingKeys = existingKeys,
+        )
 
         if (parsed.isEmpty()) {
-            if (_uiState.value.hasQueuedItems && startImmediately && !_uiState.value.isRunning) {
+            if (state.hasQueuedItems && startImmediately && !state.isRunning) {
                 startSerialQueue()
             } else {
                 _uiState.update {
                     it.copy(
-                        statusBannerMessage = if (raw.isBlank()) {
-                            "Enter at least one X username or profile link."
+                        statusBannerMessage = if (state.rawInput.isBlank()) {
+                            "Enter at least one username or profile link."
                         } else {
                             "All entered usernames are already in your queue."
                         }
@@ -129,40 +140,50 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        appendUsernames(parsed, clearInput = true, startImmediately = startImmediately)
+        appendTargets(parsed, clearInput = true, startImmediately = startImmediately)
     }
 
     fun appendImportedText(text: String, startImmediately: Boolean = false) {
-        val existingLower = _uiState.value.items.map { it.username.lowercase() }.toSet()
-        val parsed = UsernameParser.parseBatch(text, existingLower)
+        val state = _uiState.value
+        val existingKeys = state.items.map { "${it.platform.name}:${it.username.lowercase()}" }.toSet()
+        val parsed = UsernameParser.parseBatchTargets(
+            rawInput = text,
+            defaultPlatform = state.selectedPlatform,
+            existingKeys = existingKeys,
+        )
         if (parsed.isEmpty()) {
             _uiState.update {
                 it.copy(statusBannerMessage = "No new valid usernames found in file.")
             }
             return
         }
-        appendUsernames(
-            usernames = parsed,
+        appendTargets(
+            targets = parsed,
             clearInput = false,
             startImmediately = startImmediately,
             message = "Added ${parsed.size} username(s) to queue."
         )
     }
 
-    private fun appendUsernames(
-        usernames: List<String>,
+    private fun appendTargets(
+        targets: List<ParsedTarget>,
         clearInput: Boolean,
         startImmediately: Boolean,
         message: String? = null,
     ) {
         _uiState.update { current ->
             val startIdx = current.items.size + 1
-            val newItems = usernames.mapIndexed { offset, handle ->
+            val newItems = targets.mapIndexed { offset, target ->
+                val url = when (target.platform) {
+                    SocialPlatform.X -> "https://x.com/${target.username}"
+                    SocialPlatform.INSTAGRAM -> "https://www.instagram.com/${target.username}/"
+                }
                 UsernameCheckItem(
                     id = UUID.randomUUID().toString(),
                     index = startIdx + offset,
-                    username = handle,
-                    url = "https://x.com/$handle",
+                    username = target.username,
+                    platform = target.platform,
+                    url = url,
                     status = AccountStatus.QUEUED,
                     detail = "Waiting in queue",
                 )
@@ -224,7 +245,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
         while (true) {
             val nextItem = claimNextQueuedItem() ?: break
 
-            val probe = checkSingleUsername(nextItem.username)
+            val probe = checkSingleAccount(nextItem.username, nextItem.platform)
 
             updateItem(nextItem.id) {
                 it.copy(
@@ -255,7 +276,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
                     if (item.id == next.id) {
                         item.copy(
                             status = AccountStatus.CHECKING,
-                            detail = "Checking x.com/${item.username}..."
+                            detail = "Checking ${item.displayUrl}..."
                         )
                     } else {
                         item
@@ -266,12 +287,16 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
         next
     }
 
-    private suspend fun checkSingleUsername(username: String): CheckProbeResult {
-        return when (val httpOutcome = httpChecker.checkAccount(username)) {
+    private suspend fun checkSingleAccount(
+        username: String,
+        platform: SocialPlatform,
+    ): CheckProbeResult {
+        return when (val httpOutcome = httpChecker.checkAccount(username, platform)) {
             is XAccountHttpChecker.HttpCheckOutcome.Definitive -> httpOutcome.result
             is XAccountHttpChecker.HttpCheckOutcome.NeedsWebViewFallback -> {
                 getOrCreateWebEngine().checkAccount(
                     username = username,
+                    platform = platform,
                     takenHint = httpOutcome.takenConfirmed,
                 )
             }
@@ -390,10 +415,10 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun buildFullReportCsv(): String {
-        val header = "Serial,Username,URL,Status,Detail"
+        val header = "Serial,Platform,Username,URL,Status,Detail"
         val rows = _uiState.value.items.map { item ->
             val safeDetail = item.detail.replace("\"", "\"\"")
-            "${item.index},\"${item.username}\",\"${item.url}\",${item.status.name},\"$safeDetail\""
+            "${item.index},${item.platform.name},\"${item.username}\",\"${item.url}\",${item.status.name},\"$safeDetail\""
         }
         return (listOf(header) + rows).joinToString("\n")
     }

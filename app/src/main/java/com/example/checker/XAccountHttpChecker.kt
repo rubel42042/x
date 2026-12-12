@@ -1,6 +1,7 @@
 package com.example.checker
 
 import com.example.model.AccountStatus
+import com.example.model.SocialPlatform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -14,15 +15,15 @@ import java.net.URL
 import java.net.URLEncoder
 
 /**
- * Fast, concurrent-safe HTTP verifier for X (Twitter) usernames.
- * Queries syndication, username_available, and oEmbed in parallel so each check
- * resolves in ~150-400ms without hitting WebView guest-session limits.
+ * Fast, concurrent-safe HTTP verifier for both X (Twitter) and Instagram usernames.
+ * Resolves accounts via public endpoints/HTML metadata before falling back to WebView DOM inspection.
  */
 class XAccountHttpChecker {
 
     companion object {
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val INSTAGRAM_APP_ID = "936619743392459"
         private const val CONNECT_TIMEOUT_MS = 4_500
         private const val READ_TIMEOUT_MS = 5_000
     }
@@ -32,11 +33,17 @@ class XAccountHttpChecker {
         data class NeedsWebViewFallback(val takenConfirmed: Boolean, val reason: String) : HttpCheckOutcome
     }
 
-    suspend fun checkAccount(username: String): HttpCheckOutcome = withContext(Dispatchers.IO) {
+    suspend fun checkAccount(username: String, platform: SocialPlatform): HttpCheckOutcome {
+        return when (platform) {
+            SocialPlatform.X -> checkXAccount(username)
+            SocialPlatform.INSTAGRAM -> checkInstagramAccount(username)
+        }
+    }
+
+    private suspend fun checkXAccount(username: String): HttpCheckOutcome = withContext(Dispatchers.IO) {
         val encoded = URLEncoder.encode(username, "UTF-8")
 
         coroutineScope {
-            // Query syndication, availability, and oEmbed concurrently for maximum speed
             val syndicationDeferred = async { querySyndication(username, encoded) }
             val availabilityDeferred = async { queryUsernameAvailability(encoded) }
             val oembedDeferred = async { queryOEmbed(encoded) }
@@ -65,6 +72,122 @@ class XAccountHttpChecker {
                 reason = if (takenConfirmed) "Verify private/suspended state" else "Inconclusive HTTP response"
             )
         }
+    }
+
+    private suspend fun checkInstagramAccount(username: String): HttpCheckOutcome = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(username, "UTF-8")
+
+        coroutineScope {
+            val apiDeferred = async { queryInstagramWebProfileApi(username, encoded) }
+            val pageDeferred = async { queryInstagramProfilePage(username, encoded) }
+
+            val apiResult = apiDeferred.await()
+            if (apiResult != null) {
+                pageDeferred.cancel()
+                return@coroutineScope HttpCheckOutcome.Definitive(apiResult)
+            }
+
+            val pageResult = pageDeferred.await()
+            if (pageResult != null) {
+                return@coroutineScope HttpCheckOutcome.Definitive(pageResult)
+            }
+
+            HttpCheckOutcome.NeedsWebViewFallback(
+                takenConfirmed = false,
+                reason = "Verify Instagram profile in WebView"
+            )
+        }
+    }
+
+    private fun queryInstagramWebProfileApi(username: String, encodedUsername: String): CheckProbeResult? {
+        val url = "https://www.instagram.com/api/v1/users/web_profile_info/?username=$encodedUsername"
+        val response = executeGet(
+            urlString = url,
+            extraHeaders = mapOf(
+                "X-IG-App-ID" to INSTAGRAM_APP_ID,
+                "X-Requested-With" to "XMLHttpRequest",
+                "Referer" to "https://www.instagram.com/$encodedUsername/",
+            )
+        ) ?: return null
+
+        if (response.code == 404) {
+            return CheckProbeResult(AccountStatus.NOT_FOUND, "Sorry, this page isn't available")
+        }
+        if (response.code != 200 || response.body.isBlank()) return null
+
+        return try {
+            val json = JSONObject(response.body)
+            val userObj = json.optJSONObject("data")?.optJSONObject("user")
+            if (userObj != null) {
+                val fullName = userObj.optString("full_name", "").trim()
+                val isPrivate = userObj.optBoolean("is_private", false)
+                val followers = userObj.optJSONObject("edge_followed_by")?.optInt("count", -1) ?: -1
+                val detail = buildString {
+                    if (fullName.isNotEmpty()) append(fullName) else append("@$username")
+                    if (followers >= 0) {
+                        append(" • $followers followers")
+                    } else if (isPrivate) {
+                        append(" • Private account")
+                    } else {
+                        append(" • Account exists")
+                    }
+                }
+                CheckProbeResult(AccountStatus.EXISTS, detail)
+            } else {
+                val status = json.optString("status", "")
+                val message = json.optString("message", "").lowercase()
+                if (status == "fail" && message.contains("not found")) {
+                    CheckProbeResult(AccountStatus.NOT_FOUND, "Sorry, this page isn't available")
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun queryInstagramProfilePage(username: String, encodedUsername: String): CheckProbeResult? {
+        val url = "https://www.instagram.com/$encodedUsername/"
+        val response = executeGet(
+            urlString = url,
+            extraHeaders = mapOf(
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language" to "en-US,en;q=0.9",
+            )
+        ) ?: return null
+
+        if (response.code == 404) {
+            return CheckProbeResult(AccountStatus.NOT_FOUND, "Sorry, this page isn't available")
+        }
+        if (response.code != 200 || response.body.isBlank()) return null
+
+        val lowerBody = response.body.lowercase()
+        val finalUrlLower = response.finalUrl.lowercase()
+
+        if (finalUrlLower.contains("/accounts/login")) {
+            return null
+        }
+
+        if (lowerBody.contains("sorry, this page isn't available") ||
+            lowerBody.contains("sorry, this page isn&#39;t available") ||
+            lowerBody.contains("sorry, this page isn\\u2019t available") ||
+            lowerBody.contains("<title>page not found")
+        ) {
+            return CheckProbeResult(AccountStatus.NOT_FOUND, "Sorry, this page isn't available")
+        }
+
+        val lowerHandle = username.lowercase()
+        val hasOgHandle = lowerBody.contains("(@$lowerHandle)") ||
+            lowerBody.contains("\"username\":\"$lowerHandle\"") ||
+            lowerBody.contains("instagram.com/$lowerHandle/")
+        val hasFollowerMeta = lowerBody.contains("followers") && lowerBody.contains("following")
+
+        if (hasOgHandle && (hasFollowerMeta || lowerBody.contains("instagram photos and videos"))) {
+            return CheckProbeResult(AccountStatus.EXISTS, "Account exists")
+        }
+
+        return null
     }
 
     private fun querySyndication(username: String, encodedUsername: String): CheckProbeResult? {
@@ -153,9 +276,12 @@ class XAccountHttpChecker {
         return null
     }
 
-    private data class HttpResult(val code: Int, val body: String)
+    private data class HttpResult(val code: Int, val body: String, val finalUrl: String)
 
-    private fun executeGet(urlString: String): HttpResult? {
+    private fun executeGet(
+        urlString: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): HttpResult? {
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
@@ -165,13 +291,15 @@ class XAccountHttpChecker {
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json, text/plain, */*")
+                extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             val code = connection.responseCode
+            val finalUrl = connection.url?.toString().orEmpty()
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.use { input ->
                 BufferedReader(InputStreamReader(input)).readText()
             }.orEmpty()
-            HttpResult(code, body)
+            HttpResult(code, body, finalUrl)
         } catch (_: Exception) {
             null
         } finally {

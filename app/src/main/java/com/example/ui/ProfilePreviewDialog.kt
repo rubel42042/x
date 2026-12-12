@@ -232,8 +232,11 @@ fun ProfilePreviewDialog(
                                                   var txt = (dlg.innerText || "").toLowerCase();
                                                   if (txt.indexOf("get the full app") !== -1 ||
                                                       txt.indexOf("open x") !== -1 ||
+                                                      txt.indexOf("open app") !== -1 ||
+                                                      txt.indexOf("get the instagram app") !== -1 ||
+                                                      txt.indexOf("allow all cookies") !== -1 ||
                                                       txt.indexOf("see what people are talking about") !== -1) {
-                                                    var btn = dlg.querySelector('[aria-label="Close"], [data-testid="app-bar-close"]');
+                                                    var btn = dlg.querySelector('[aria-label="Close"], [data-testid="app-bar-close"], button[aria-label*="Close" i]');
                                                     if (btn) { try { btn.click(); } catch(_) {} }
                                                     dlg.style.display = "none";
                                                     try { dlg.remove(); } catch(_) {}

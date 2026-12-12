@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.model.ParsedTarget
+import com.example.model.SocialPlatform
 import com.example.model.UsernameParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -32,5 +34,20 @@ class ExampleUnitTest {
         )
 
         assertEquals(listOf("alpha", "beta", "gamma", "epsilon"), parsed)
+    }
+
+    @Test
+    fun parseToken_supportsInstagramHandlesWithDotsAndUrls() {
+        assertEquals(
+            ParsedTarget("rajeexv.nazarre", SocialPlatform.INSTAGRAM),
+            UsernameParser.parseToken("https://instagram.com/rajeexv.nazarre/", SocialPlatform.X)
+        )
+        assertEquals(
+            ParsedTarget("rajeexv.nazarre", SocialPlatform.INSTAGRAM),
+            UsernameParser.parseToken("@rajeexv.nazarre", SocialPlatform.INSTAGRAM)
+        )
+        assertNull(
+            UsernameParser.parseToken("https://www.instagram.com/reel/abc123", SocialPlatform.INSTAGRAM)
+        )
     }
 }

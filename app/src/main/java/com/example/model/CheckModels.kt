@@ -1,5 +1,14 @@
 package com.example.model
 
+enum class SocialPlatform(
+    val displayName: String,
+    val shortLabel: String,
+    val domain: String,
+) {
+    X(displayName = "X (Twitter)", shortLabel = "X", domain = "x.com"),
+    INSTAGRAM(displayName = "Instagram", shortLabel = "IG", domain = "instagram.com"),
+}
+
 enum class AccountStatus {
     QUEUED,
     CHECKING,
@@ -32,24 +41,62 @@ data class UsernameCheckItem(
     val id: String,
     val index: Int,
     val username: String,
-    val url: String = "https://x.com/$username",
+    val platform: SocialPlatform = SocialPlatform.X,
+    val url: String = when (platform) {
+        SocialPlatform.X -> "https://x.com/$username"
+        SocialPlatform.INSTAGRAM -> "https://www.instagram.com/$username/"
+    },
     val status: AccountStatus = AccountStatus.QUEUED,
     val detail: String = "",
     val checkedAtMillis: Long? = null,
+) {
+    val displayUrl: String
+        get() = "${platform.domain}/$username"
+}
+
+data class ParsedTarget(
+    val username: String,
+    val platform: SocialPlatform,
 )
 
 object UsernameParser {
     private val delimiterRegex = Regex("[\\s,;]+")
-    private val urlPrefixRegex = Regex(
+    private val xUrlPrefixRegex = Regex(
         pattern = "^(?:https?://)?(?:www\\.|mobile\\.)?(?:x\\.com|twitter\\.com)/+",
         option = RegexOption.IGNORE_CASE
     )
+    private val igUrlPrefixRegex = Regex(
+        pattern = "^(?:https?://)?(?:www\\.|m\\.)?(?:instagram\\.com|instagr\\.am)/+",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val reservedXRoutes = setOf(
+        "home", "explore", "notifications", "messages", "search", "settings", "i"
+    )
+    private val reservedIgRoutes = setOf(
+        "p", "reel", "reels", "stories", "explore", "accounts", "direct", "tv", "about"
+    )
 
     fun normalizeSingle(rawToken: String): String? {
+        return parseToken(rawToken, SocialPlatform.X)?.username
+    }
+
+    fun parseToken(rawToken: String, defaultPlatform: SocialPlatform): ParsedTarget? {
         var token = rawToken.trim()
         if (token.isEmpty()) return null
 
-        token = urlPrefixRegex.replace(token, "")
+        val detectedPlatform = when {
+            igUrlPrefixRegex.containsMatchIn(token) -> {
+                token = igUrlPrefixRegex.replace(token, "")
+                SocialPlatform.INSTAGRAM
+            }
+            xUrlPrefixRegex.containsMatchIn(token) -> {
+                token = xUrlPrefixRegex.replace(token, "")
+                SocialPlatform.X
+            }
+            else -> defaultPlatform
+        }
+
         token = token.substringBefore('?').substringBefore('#').substringBefore('/')
         token = token.trim().trimStart('@')
 
@@ -58,23 +105,42 @@ object UsernameParser {
 
         if (token.isEmpty()) return null
         val lower = token.lowercase()
-        if (lower in setOf("home", "explore", "notifications", "messages", "search", "settings", "i")) {
+        val reserved = when (detectedPlatform) {
+            SocialPlatform.X -> reservedXRoutes
+            SocialPlatform.INSTAGRAM -> reservedIgRoutes
+        }
+        if (lower in reserved) {
             return null
         }
-        return token
+        return ParsedTarget(username = token, platform = detectedPlatform)
     }
 
-    fun parseBatch(rawInput: String, existingUsernamesLower: Set<String> = emptySet()): List<String> {
+    fun parseBatch(
+        rawInput: String,
+        existingUsernamesLower: Set<String> = emptySet(),
+    ): List<String> {
+        return parseBatchTargets(
+            rawInput = rawInput,
+            defaultPlatform = SocialPlatform.X,
+            existingKeys = existingUsernamesLower.map { "${SocialPlatform.X.name}:$it" }.toSet(),
+        ).map { it.username }
+    }
+
+    fun parseBatchTargets(
+        rawInput: String,
+        defaultPlatform: SocialPlatform,
+        existingKeys: Set<String> = emptySet(),
+    ): List<ParsedTarget> {
         if (rawInput.isBlank()) return emptyList()
-        val seen = existingUsernamesLower.toMutableSet()
-        val result = mutableListOf<String>()
+        val seen = existingKeys.toMutableSet()
+        val result = mutableListOf<ParsedTarget>()
 
         rawInput.split(delimiterRegex).forEach { part ->
-            val cleaned = normalizeSingle(part)
-            if (cleaned != null) {
-                val key = cleaned.lowercase()
+            val parsed = parseToken(part, defaultPlatform)
+            if (parsed != null) {
+                val key = "${parsed.platform.name}:${parsed.username.lowercase()}"
                 if (seen.add(key)) {
-                    result.add(cleaned)
+                    result.add(parsed)
                 }
             }
         }
