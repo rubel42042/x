@@ -1,0 +1,6 @@
+{
+  "name": "X Checker",
+  "description": "Batch and serial X (Twitter) username availability and account existence checker with live x.com profile preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

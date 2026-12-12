@@ -1,0 +1,379 @@
+package com.example.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.checker.CheckProbeResult
+import com.example.checker.XAccountHttpChecker
+import com.example.checker.XAccountWebViewEngine
+import com.example.model.AccountStatus
+import com.example.model.CheckFilter
+import com.example.model.CheckSpeed
+import com.example.model.UsernameCheckItem
+import com.example.model.UsernameParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+data class CheckerUiState(
+    val rawInput: String = "",
+    val items: List<UsernameCheckItem> = emptyList(),
+    val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val currentCheckingUsername: String? = null,
+    val currentCheckingIndex: Int? = null,
+    val selectedFilter: CheckFilter = CheckFilter.ALL,
+    val selectedSpeed: CheckSpeed = CheckSpeed.NORMAL,
+    val showLiveMonitor: Boolean = false,
+    val previewItem: UsernameCheckItem? = null,
+    val statusBannerMessage: String? = null,
+) {
+    val totalCount: Int get() = items.size
+    val existsCount: Int get() = items.count { it.status == AccountStatus.EXISTS }
+    val notFoundCount: Int get() = items.count { it.status == AccountStatus.NOT_FOUND }
+    val suspendedCount: Int get() = items.count { it.status == AccountStatus.SUSPENDED }
+    val pendingOrErrorCount: Int
+        get() = items.count {
+            it.status == AccountStatus.QUEUED ||
+                it.status == AccountStatus.CHECKING ||
+                it.status == AccountStatus.ERROR
+        }
+    val completedCount: Int
+        get() = items.count {
+            it.status == AccountStatus.EXISTS ||
+                it.status == AccountStatus.NOT_FOUND ||
+                it.status == AccountStatus.SUSPENDED ||
+                it.status == AccountStatus.ERROR
+        }
+    val hasQueuedItems: Boolean get() = items.any { it.status == AccountStatus.QUEUED }
+    val hasErrorItems: Boolean get() = items.any { it.status == AccountStatus.ERROR }
+
+    val filteredItems: List<UsernameCheckItem>
+        get() = when (selectedFilter) {
+            CheckFilter.ALL -> items
+            CheckFilter.EXISTS -> items.filter { it.status == AccountStatus.EXISTS }
+            CheckFilter.NOT_FOUND -> items.filter { it.status == AccountStatus.NOT_FOUND }
+            CheckFilter.OTHER -> items.filter {
+                it.status == AccountStatus.QUEUED ||
+                    it.status == AccountStatus.CHECKING ||
+                    it.status == AccountStatus.SUSPENDED ||
+                    it.status == AccountStatus.ERROR
+            }
+        }
+}
+
+class CheckerViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val httpChecker = XAccountHttpChecker()
+    private var _webEngine: XAccountWebViewEngine? = null
+    private val _webEngineState = MutableStateFlow<XAccountWebViewEngine?>(null)
+    val webEngineState: StateFlow<XAccountWebViewEngine?> = _webEngineState.asStateFlow()
+
+    fun getOrCreateWebEngine(): XAccountWebViewEngine {
+        return _webEngine ?: XAccountWebViewEngine(getApplication()).also {
+            _webEngine = it
+            _webEngineState.value = it
+        }
+    }
+
+    private val _uiState = MutableStateFlow(CheckerUiState())
+    val uiState: StateFlow<CheckerUiState> = _uiState.asStateFlow()
+
+    private var serialCheckJob: Job? = null
+
+    fun onRawInputChanged(value: String) {
+        _uiState.update { it.copy(rawInput = value) }
+    }
+
+    fun enqueueFromInputAndStart(startImmediately: Boolean = true) {
+        val raw = _uiState.value.rawInput
+        val existingLower = _uiState.value.items.map { it.username.lowercase() }.toSet()
+        val parsed = UsernameParser.parseBatch(raw, existingLower)
+
+        if (parsed.isEmpty()) {
+            if (_uiState.value.hasQueuedItems && startImmediately && !_uiState.value.isRunning) {
+                startSerialQueue()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusBannerMessage = if (raw.isBlank()) {
+                            "Enter at least one X username or profile link."
+                        } else {
+                            "All entered usernames are already in your queue."
+                        }
+                    )
+                }
+            }
+            return
+        }
+
+        appendUsernames(parsed, clearInput = true, startImmediately = startImmediately)
+    }
+
+    fun appendImportedText(text: String, startImmediately: Boolean = false) {
+        val existingLower = _uiState.value.items.map { it.username.lowercase() }.toSet()
+        val parsed = UsernameParser.parseBatch(text, existingLower)
+        if (parsed.isEmpty()) {
+            _uiState.update {
+                it.copy(statusBannerMessage = "No new valid usernames found in file.")
+            }
+            return
+        }
+        appendUsernames(
+            usernames = parsed,
+            clearInput = false,
+            startImmediately = startImmediately,
+            message = "Added ${parsed.size} username(s) to serial queue."
+        )
+    }
+
+    private fun appendUsernames(
+        usernames: List<String>,
+        clearInput: Boolean,
+        startImmediately: Boolean,
+        message: String? = null,
+    ) {
+        _uiState.update { current ->
+            val startIdx = current.items.size + 1
+            val newItems = usernames.mapIndexed { offset, handle ->
+                UsernameCheckItem(
+                    id = UUID.randomUUID().toString(),
+                    index = startIdx + offset,
+                    username = handle,
+                    url = "https://x.com/$handle",
+                    status = AccountStatus.QUEUED,
+                    detail = "Waiting in queue",
+                )
+            }
+            current.copy(
+                rawInput = if (clearInput) "" else current.rawInput,
+                items = current.items + newItems,
+                statusBannerMessage = message,
+            )
+        }
+
+        if (startImmediately && !_uiState.value.isRunning) {
+            startSerialQueue()
+        }
+    }
+
+    fun startSerialQueue() {
+        if (_uiState.value.isRunning) return
+        if (!_uiState.value.hasQueuedItems) return
+
+        _uiState.update { it.copy(isRunning = true, isPaused = false) }
+
+        serialCheckJob = viewModelScope.launch {
+            try {
+                while (true) {
+                    val nextItem = _uiState.value.items.firstOrNull {
+                        it.status == AccountStatus.QUEUED
+                    } ?: break
+
+                    updateItem(nextItem.id) {
+                        it.copy(
+                            status = AccountStatus.CHECKING,
+                            detail = "Checking x.com/${it.username}..."
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            currentCheckingUsername = nextItem.username,
+                            currentCheckingIndex = nextItem.index,
+                        )
+                    }
+
+                    val probe = checkSingleUsername(nextItem.username)
+
+                    updateItem(nextItem.id) {
+                        it.copy(
+                            status = probe.status,
+                            detail = probe.detail,
+                            checkedAtMillis = System.currentTimeMillis(),
+                        )
+                    }
+
+                    val hasMore = _uiState.value.items.any { it.status == AccountStatus.QUEUED }
+                    if (hasMore) {
+                        delay(_uiState.value.selectedSpeed.delayMs)
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(
+                        items = state.items.map { item ->
+                            if (item.status == AccountStatus.CHECKING) {
+                                item.copy(status = AccountStatus.QUEUED, detail = "Paused in queue")
+                            } else {
+                                item
+                            }
+                        }
+                    )
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        isRunning = false,
+                        currentCheckingUsername = null,
+                        currentCheckingIndex = null,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun checkSingleUsername(username: String): CheckProbeResult {
+        // When Live Web monitor is visible, drive the live WebView so the user watches x.com/username load
+        if (_uiState.value.showLiveMonitor) {
+            return getOrCreateWebEngine().checkAccount(username)
+        }
+
+        return when (val httpOutcome = httpChecker.checkAccount(username)) {
+            is XAccountHttpChecker.HttpCheckOutcome.Definitive -> httpOutcome.result
+            is XAccountHttpChecker.HttpCheckOutcome.NeedsWebViewFallback -> {
+                getOrCreateWebEngine().checkAccount(username)
+            }
+        }
+    }
+
+    fun pauseQueue() {
+        serialCheckJob?.cancel()
+        serialCheckJob = null
+        viewModelScope.launch {
+            _webEngine?.stopCurrentLoad()
+        }
+        _uiState.update { state ->
+            state.copy(
+                isRunning = false,
+                isPaused = true,
+                currentCheckingUsername = null,
+                currentCheckingIndex = null,
+                items = state.items.map { item ->
+                    if (item.status == AccountStatus.CHECKING) {
+                        item.copy(status = AccountStatus.QUEUED, detail = "Paused in queue")
+                    } else {
+                        item
+                    }
+                }
+            )
+        }
+    }
+
+    fun retryItem(id: String) {
+        updateItem(id) {
+            it.copy(status = AccountStatus.QUEUED, detail = "Queued for re-check")
+        }
+        if (!_uiState.value.isRunning) {
+            startSerialQueue()
+        }
+    }
+
+    fun retryAllFailed() {
+        _uiState.update { state ->
+            state.copy(
+                items = state.items.map { item ->
+                    if (item.status == AccountStatus.ERROR) {
+                        item.copy(status = AccountStatus.QUEUED, detail = "Queued for retry")
+                    } else {
+                        item
+                    }
+                }
+            )
+        }
+        if (!_uiState.value.isRunning) {
+            startSerialQueue()
+        }
+    }
+
+    fun removeItem(id: String) {
+        _uiState.update { state ->
+            val remaining = state.items.filterNot { it.id == id }
+                .mapIndexed { idx, item -> item.copy(index = idx + 1) }
+            state.copy(items = remaining)
+        }
+    }
+
+    fun clearAll() {
+        serialCheckJob?.cancel()
+        serialCheckJob = null
+        viewModelScope.launch { _webEngine?.stopCurrentLoad() }
+        _uiState.update {
+            it.copy(
+                items = emptyList(),
+                isRunning = false,
+                isPaused = false,
+                currentCheckingUsername = null,
+                currentCheckingIndex = null,
+                selectedFilter = CheckFilter.ALL,
+            )
+        }
+    }
+
+    fun selectFilter(filter: CheckFilter) {
+        _uiState.update { it.copy(selectedFilter = filter) }
+    }
+
+    fun selectSpeed(speed: CheckSpeed) {
+        _uiState.update { it.copy(selectedSpeed = speed) }
+    }
+
+    fun toggleLiveMonitor() {
+        _uiState.update { it.copy(showLiveMonitor = !it.showLiveMonitor) }
+    }
+
+    fun openPreview(item: UsernameCheckItem) {
+        _uiState.update { it.copy(previewItem = item) }
+    }
+
+    fun closePreview() {
+        _uiState.update { it.copy(previewItem = null) }
+    }
+
+    fun clearStatusBanner() {
+        _uiState.update { it.copy(statusBannerMessage = null) }
+    }
+
+    fun buildUsernamesListForCopy(filter: CheckFilter): String {
+        val targetItems = when (filter) {
+            CheckFilter.ALL -> _uiState.value.items
+            CheckFilter.EXISTS -> _uiState.value.items.filter { it.status == AccountStatus.EXISTS }
+            CheckFilter.NOT_FOUND -> _uiState.value.items.filter { it.status == AccountStatus.NOT_FOUND }
+            CheckFilter.OTHER -> _uiState.value.items.filter {
+                it.status == AccountStatus.SUSPENDED || it.status == AccountStatus.ERROR
+            }
+        }
+        return targetItems.joinToString("\n") { it.username }
+    }
+
+    fun buildFullReportCsv(): String {
+        val header = "Serial,Username,URL,Status,Detail"
+        val rows = _uiState.value.items.map { item ->
+            val safeDetail = item.detail.replace("\"", "\"\"")
+            "${item.index},\"${item.username}\",\"${item.url}\",${item.status.name},\"$safeDetail\""
+        }
+        return (listOf(header) + rows).joinToString("\n")
+    }
+
+    private fun updateItem(id: String, transform: (UsernameCheckItem) -> UsernameCheckItem) {
+        _uiState.update { state ->
+            state.copy(
+                items = state.items.map { item ->
+                    if (item.id == id) transform(item) else item
+                }
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        serialCheckJob?.cancel()
+        _webEngine?.destroy()
+        _webEngine = null
+    }
+}

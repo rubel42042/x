@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">X Checker</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_refresh">Refresh</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_open_external">Open in browser</string>
+    <string name="cd_copy">Copy</string>
+    <string name="cd_exists">Account exists</string>
+    <string name="cd_not_found">Account does not exist</string>
+    <string name="cd_suspended">Account suspended</string>
+    <string name="cd_checking">Checking account</string>
+    <string name="cd_queued">Queued</string>
+    <string name="cd_error">Check failed</string>
+</resources>
