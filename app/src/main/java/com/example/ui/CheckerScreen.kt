@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -112,6 +113,7 @@ import com.example.R
 import com.example.model.AccountStatus
 import com.example.model.CheckFilter
 import com.example.model.CheckSpeed
+import com.example.model.ConcurrencyMode
 import com.example.model.UsernameCheckItem
 import com.example.model.UsernameParser
 import com.example.ui.theme.LocalStatusColors
@@ -236,7 +238,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                 style = MaterialTheme.typography.titleLarge,
                             )
                             Text(
-                                text = "Serial x.com/username verifier",
+                                text = "Fast x.com/username verifier",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -297,7 +299,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                 // Only attach the shared WebView once lazily initialized (when Live Web is toggled
                 // on or a WebView fallback check is triggered), preventing startup Chromium overhead.
                 val activeWebEngine = if (uiState.showLiveMonitor) {
-                    webEngine ?: viewModel.getOrCreateWebEngine()
+                    webEngine ?: viewModel.getOrCreateWebEngineSync()
                 } else {
                     webEngine
                 }
@@ -331,6 +333,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                     pendingCount = pendingParsedCount,
                                     isRunning = uiState.isRunning,
                                     selectedSpeed = uiState.selectedSpeed,
+                                    concurrencyMode = uiState.concurrencyMode,
                                     onInputChange = viewModel::onRawInputChanged,
                                     onPasteClick = {
                                         val pasted = readFromClipboard(context)
@@ -348,6 +351,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                         importTxtLauncher.launch(arrayOf("text/plain", "text/csv", "*/*"))
                                     },
                                     onSpeedSelect = viewModel::selectSpeed,
+                                    onConcurrencySelect = viewModel::selectConcurrency,
                                     onStartCheck = { viewModel.enqueueFromInputAndStart(true) },
                                     onClearInput = { viewModel.onRawInputChanged("") },
                                 )
@@ -403,6 +407,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                 pendingCount = pendingParsedCount,
                                 isRunning = uiState.isRunning,
                                 selectedSpeed = uiState.selectedSpeed,
+                                concurrencyMode = uiState.concurrencyMode,
                                 onInputChange = viewModel::onRawInputChanged,
                                 onPasteClick = {
                                     val pasted = readFromClipboard(context)
@@ -420,6 +425,7 @@ fun CheckerScreen(viewModel: CheckerViewModel) {
                                     importTxtLauncher.launch(arrayOf("text/plain", "text/csv", "*/*"))
                                 },
                                 onSpeedSelect = viewModel::selectSpeed,
+                                onConcurrencySelect = viewModel::selectConcurrency,
                                 onStartCheck = { viewModel.enqueueFromInputAndStart(true) },
                                 onClearInput = { viewModel.onRawInputChanged("") },
                             )
@@ -607,14 +613,17 @@ private fun UsernameInputCard(
     pendingCount: Int,
     isRunning: Boolean,
     selectedSpeed: CheckSpeed,
+    concurrencyMode: ConcurrencyMode,
     onInputChange: (String) -> Unit,
     onPasteClick: () -> Unit,
     onImportClick: () -> Unit,
     onSpeedSelect: (CheckSpeed) -> Unit,
+    onConcurrencySelect: (ConcurrencyMode) -> Unit,
     onStartCheck: () -> Unit,
     onClearInput: () -> Unit,
 ) {
     var speedMenuExpanded by remember { mutableStateOf(false) }
+    var concurrencyMenuExpanded by remember { mutableStateOf(false) }
 
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -638,7 +647,7 @@ private fun UsernameInputCard(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Enter 1 or unlimited usernames — checks x.com/username serially",
+                        text = "Enter 1 or unlimited usernames — checks ${concurrencyMode.workers} at a time",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -722,6 +731,43 @@ private fun UsernameInputCard(
 
                 Box {
                     OutlinedButton(
+                        onClick = { concurrencyMenuExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("concurrency_selector_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(concurrencyMode.label, style = MaterialTheme.typography.labelMedium)
+                    }
+
+                    DropdownMenu(
+                        expanded = concurrencyMenuExpanded,
+                        onDismissRequest = { concurrencyMenuExpanded = false },
+                    ) {
+                        ConcurrencyMode.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = { Text(mode.label) },
+                                onClick = {
+                                    onConcurrencySelect(mode)
+                                    concurrencyMenuExpanded = false
+                                },
+                                leadingIcon = {
+                                    if (mode == concurrencyMode) {
+                                        Icon(Icons.Rounded.Check, contentDescription = null)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Box {
+                    OutlinedButton(
                         onClick = { speedMenuExpanded = true },
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -788,8 +834,8 @@ private fun UsernameInputCard(
                 Text(
                     text = when {
                         isRunning && pendingCount > 0 -> "Add $pendingCount to Running Queue"
-                        pendingCount > 0 -> "Check $pendingCount Username${if (pendingCount == 1) "" else "s"} Serially"
-                        else -> "Start Serial Check"
+                        pendingCount > 0 -> "Check $pendingCount Username${if (pendingCount == 1) "" else "s"} (${concurrencyMode.label})"
+                        else -> "Start Fast Check"
                     },
                     style = MaterialTheme.typography.labelLarge,
                 )
@@ -826,9 +872,10 @@ private fun SerialControlCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val active = uiState.checkingUsernames
                     val titleText = when {
-                        uiState.isRunning && uiState.currentCheckingUsername != null ->
-                            "Checking @${uiState.currentCheckingUsername} (${uiState.currentCheckingIndex}/${uiState.totalCount})"
+                        uiState.isRunning && active.isNotEmpty() ->
+                            "Checking ${active.size} • $done/${uiState.totalCount} done"
                         uiState.hasQueuedItems ->
                             "Paused • $done / ${uiState.totalCount} checked"
                         else ->
@@ -840,11 +887,13 @@ private fun SerialControlCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (uiState.isRunning && uiState.currentCheckingUsername != null) {
+                    if (uiState.isRunning && active.isNotEmpty()) {
                         Text(
-                            text = "x.com/${uiState.currentCheckingUsername}",
+                            text = active.joinToString(", ") { "@$it" },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

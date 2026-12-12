@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -30,6 +32,8 @@ data class CheckProbeResult(
 )
 
 class XAccountWebViewEngine(context: Context) {
+
+    private val mutex = Mutex()
 
     private val _pageProgress = MutableStateFlow(0)
     val pageProgress: StateFlow<Int> = _pageProgress.asStateFlow()
@@ -46,9 +50,6 @@ class XAccountWebViewEngine(context: Context) {
     @Volatile
     private var mainFrameError: String? = null
 
-    @Volatile
-    private var activeLoadToken: Long = 0L
-
     val webView: WebView = createConfiguredWebView(context.applicationContext)
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -63,7 +64,6 @@ class XAccountWebViewEngine(context: Context) {
                 loadsImagesAutomatically = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 cacheMode = WebSettings.LOAD_DEFAULT
-                // Use standard Mobile Chrome UA so x.com renders the normal mobile profile view
                 userAgentString =
                     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             }
@@ -94,6 +94,23 @@ class XAccountWebViewEngine(context: Context) {
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         pageFinished = true
                         _currentUrl.value = url
+                        view?.evaluateJavascript(
+                            """
+                            (function() {
+                              var dialogs = document.querySelectorAll('[role="dialog"], [data-testid="sheetDialog"]');
+                              for (var i = 0; i < dialogs.length; i++) {
+                                var t = (dialogs[i].innerText || "").toLowerCase();
+                                if (t.indexOf("get the full app") !== -1 || t.indexOf("open x") !== -1) {
+                                  var btn = dialogs[i].querySelector('[aria-label="Close"], [data-testid="app-bar-close"]');
+                                  if (btn) { try { btn.click(); } catch(_) {} }
+                                  dialogs[i].style.display = "none";
+                                  try { dialogs[i].remove(); } catch(_) {}
+                                }
+                              }
+                            })();
+                            """.trimIndent(),
+                            null
+                        )
                     }
                 }
 
@@ -122,19 +139,20 @@ class XAccountWebViewEngine(context: Context) {
         }
     }
 
-    suspend fun checkAccount(username: String, timeoutMs: Long = 15_000L): CheckProbeResult {
+    suspend fun checkAccount(
+        username: String,
+        takenHint: Boolean = false,
+        timeoutMs: Long = 7_500L,
+    ): CheckProbeResult = mutex.withLock {
         val targetUrl = "https://x.com/$username"
-        val loadToken = System.nanoTime()
 
         withContext(Dispatchers.Main) {
-            activeLoadToken = loadToken
             pageStarted = false
             pageFinished = false
             mainFrameError = null
             _pageProgress.value = 0
             _currentUrl.value = targetUrl
             webView.stopLoading()
-            // Clear previous DOM text before starting the next navigation
             webView.evaluateJavascript(
                 "if(document && document.body){document.body.innerHTML='';}",
                 null
@@ -143,48 +161,70 @@ class XAccountWebViewEngine(context: Context) {
         }
 
         val startTime = System.currentTimeMillis()
-        // Allow initial navigation & old-page teardown before inspecting DOM
-        delay(800L)
+        delay(450L)
 
         var loginWallSeenCount = 0
 
         while (System.currentTimeMillis() - startTime < timeoutMs) {
             val frameError = mainFrameError
             if (frameError != null) {
-                return CheckProbeResult(AccountStatus.ERROR, frameError)
+                return@withLock CheckProbeResult(AccountStatus.ERROR, frameError)
             }
 
             if (pageStarted || pageFinished) {
                 val probe = evaluateDom(username)
-                when (probe.status) {
-                    AccountStatus.EXISTS,
-                    AccountStatus.NOT_FOUND,
-                    AccountStatus.SUSPENDED,
-                    AccountStatus.ERROR -> return probe
-
-                    AccountStatus.CHECKING -> {
-                        if (probe.detail == "__LOGIN_WALL__") {
-                            loginWallSeenCount++
-                            if (loginWallSeenCount >= 4) {
-                                return CheckProbeResult(
-                                    AccountStatus.ERROR,
-                                    "Login prompt shown by X"
-                                )
-                            }
+                when {
+                    probe.detail == "__UNABLE_TO_SHOW__" -> {
+                        // Clear guest cookies so subsequent checks aren't stuck on X's guest block
+                        withContext(Dispatchers.Main) {
+                            CookieManager.getInstance().removeAllCookies(null)
+                            CookieManager.getInstance().flush()
+                        }
+                        return@withLock if (takenHint) {
+                            CheckProbeResult(AccountStatus.EXISTS, "Account exists (private or restricted)")
+                        } else {
+                            CheckProbeResult(
+                                AccountStatus.NOT_FOUND,
+                                "Unavailable / Private or deleted"
+                            )
                         }
                     }
 
-                    AccountStatus.QUEUED -> Unit
+                    probe.status == AccountStatus.EXISTS ||
+                        probe.status == AccountStatus.NOT_FOUND ||
+                        probe.status == AccountStatus.SUSPENDED ||
+                        probe.status == AccountStatus.ERROR -> {
+                        return@withLock probe
+                    }
+
+                    probe.detail == "__LOGIN_WALL__" -> {
+                        loginWallSeenCount++
+                        if (loginWallSeenCount >= 3) {
+                            withContext(Dispatchers.Main) {
+                                CookieManager.getInstance().removeAllCookies(null)
+                                CookieManager.getInstance().flush()
+                            }
+                            return@withLock if (takenHint) {
+                                CheckProbeResult(AccountStatus.EXISTS, "Account exists (login required to view)")
+                            } else {
+                                CheckProbeResult(AccountStatus.ERROR, "X requested login — tap to view")
+                            }
+                        }
+                    }
                 }
             }
 
-            delay(350L)
+            delay(250L)
         }
 
-        return CheckProbeResult(
-            status = AccountStatus.ERROR,
-            detail = "Timed out loading x.com/$username"
-        )
+        return@withLock if (takenHint) {
+            CheckProbeResult(AccountStatus.EXISTS, "Account exists (restricted view)")
+        } else {
+            CheckProbeResult(
+                status = AccountStatus.ERROR,
+                detail = "Timed out loading x.com/$username"
+            )
+        }
     }
 
     suspend fun stopCurrentLoad() {
@@ -219,11 +259,46 @@ class XAccountWebViewEngine(context: Context) {
                           return JSON.stringify({ status: "LOADING", detail: "Rendering" });
                         }
 
+                        // Auto-dismiss X "Get the full app experience" / "Open X" / login sheet popups
+                        var dialogs = document.querySelectorAll('[role="dialog"], [data-testid="sheetDialog"], [data-testid="confirmationSheetDialog"]');
+                        for (var i = 0; i < dialogs.length; i++) {
+                          var dlg = dialogs[i];
+                          var dlgText = (dlg.innerText || "").toLowerCase();
+                          if (dlgText.indexOf("get the full app") !== -1 ||
+                              dlgText.indexOf("open x") !== -1 ||
+                              dlgText.indexOf("see what people are talking about") !== -1 ||
+                              dlgText.indexOf("sign in to x") !== -1 ||
+                              dlgText.indexOf("log in to x") !== -1 ||
+                              dlgText.indexOf("join x today") !== -1) {
+                            var closeBtn = dlg.querySelector('[aria-label="Close"], [data-testid="app-bar-close"], [data-testid="xMigrationBottomBar"] button');
+                            if (closeBtn) { try { closeBtn.click(); } catch(_) {} }
+                            dlg.style.display = "none";
+                            try { dlg.remove(); } catch(_) {}
+                          }
+                        }
+
+                        // Unhide main content behind dismissed modal
+                        var hiddenEls = document.querySelectorAll('#react-root [aria-hidden="true"]');
+                        for (var k = 0; k < hiddenEls.length; k++) {
+                          hiddenEls[k].removeAttribute("aria-hidden");
+                        }
+
+                        // Re-read body text after dismissing any overlay
+                        bodyText = document.body ? (document.body.innerText || "") : "";
+                        lowerText = bodyText.toLowerCase();
+
                         if (lowerText.indexOf("this account doesn\u2019t exist") !== -1 ||
                             lowerText.indexOf("this account doesn't exist") !== -1 ||
                             lowerText.indexOf("account doesn\u2019t exist") !== -1 ||
                             lowerText.indexOf("account doesn't exist") !== -1) {
                           return JSON.stringify({ status: "NOT_FOUND", detail: "This account doesn't exist" });
+                        }
+
+                        if (lowerText.indexOf("we\u2019re unable to show this account") !== -1 ||
+                            lowerText.indexOf("we're unable to show this account") !== -1 ||
+                            lowerText.indexOf("unable to show this account") !== -1 ||
+                            lowerText.indexOf("account may be private, deleted, or only available on the app") !== -1) {
+                          return JSON.stringify({ status: "UNABLE_TO_SHOW", detail: "__UNABLE_TO_SHOW__" });
                         }
 
                         if (lowerText.indexOf("account suspended") !== -1) {
@@ -243,6 +318,8 @@ class XAccountWebViewEngine(context: Context) {
                         var targetHandle = $escapedHandleOnly;
                         var onTargetPath = path.indexOf("/" + targetHandle) === 0;
                         var userNameEl = document.querySelector('[data-testid="UserName"]');
+                        var profileHeaderEl = document.querySelector('[data-testid="UserProfileHeader_Items"]');
+                        var avatarEl = document.querySelector('[data-testid^="UserAvatar-Container-"]');
                         var primaryCol = document.querySelector('[data-testid="primaryColumn"]');
                         var followBtn = document.querySelector('[data-testid$="-follow"], [data-testid="userActions"]');
                         var titleLower = title.toLowerCase();
@@ -250,7 +327,7 @@ class XAccountWebViewEngine(context: Context) {
                         var hasFollowStats = lowerText.indexOf("followers") !== -1 && lowerText.indexOf("following") !== -1;
                         var hasProtected = lowerText.indexOf("these posts are protected") !== -1;
 
-                        if (onTargetPath && (userNameEl || followBtn || hasProtected || (primaryCol && (hasHandleInTitle || hasFollowStats)))) {
+                        if (onTargetPath && (userNameEl || profileHeaderEl || avatarEl || followBtn || hasProtected || hasHandleInTitle || (primaryCol && hasFollowStats))) {
                           var displayName = "";
                           if (userNameEl) {
                             var lines = (userNameEl.innerText || "").split("\n");
@@ -299,6 +376,7 @@ class XAccountWebViewEngine(context: Context) {
                 "NOT_FOUND" -> CheckProbeResult(AccountStatus.NOT_FOUND, detail)
                 "SUSPENDED" -> CheckProbeResult(AccountStatus.SUSPENDED, detail)
                 "ERROR" -> CheckProbeResult(AccountStatus.ERROR, detail)
+                "UNABLE_TO_SHOW" -> CheckProbeResult(AccountStatus.CHECKING, "__UNABLE_TO_SHOW__")
                 "LOGIN_WALL" -> CheckProbeResult(AccountStatus.CHECKING, "__LOGIN_WALL__")
                 else -> CheckProbeResult(AccountStatus.CHECKING, detail)
             }

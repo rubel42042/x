@@ -222,6 +222,35 @@ fun ProfilePreviewDialog(
                                         if (!url.isNullOrBlank()) {
                                             currentUrl = url
                                         }
+                                        view?.evaluateJavascript(
+                                            """
+                                            (function() {
+                                              function dismissXPopups() {
+                                                var dialogs = document.querySelectorAll('[role="dialog"], [data-testid="sheetDialog"], [data-testid="confirmationSheetDialog"]');
+                                                for (var i = 0; i < dialogs.length; i++) {
+                                                  var dlg = dialogs[i];
+                                                  var txt = (dlg.innerText || "").toLowerCase();
+                                                  if (txt.indexOf("get the full app") !== -1 ||
+                                                      txt.indexOf("open x") !== -1 ||
+                                                      txt.indexOf("see what people are talking about") !== -1) {
+                                                    var btn = dlg.querySelector('[aria-label="Close"], [data-testid="app-bar-close"]');
+                                                    if (btn) { try { btn.click(); } catch(_) {} }
+                                                    dlg.style.display = "none";
+                                                    try { dlg.remove(); } catch(_) {}
+                                                  }
+                                                }
+                                              }
+                                              dismissXPopups();
+                                              if (!window.__xPopupObserverInstalled) {
+                                                window.__xPopupObserverInstalled = true;
+                                                var obs = new MutationObserver(dismissXPopups);
+                                                if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+                                                setInterval(dismissXPopups, 600);
+                                              }
+                                            })();
+                                            """.trimIndent(),
+                                            null
+                                        )
                                     }
                                 }
                                 webViewRef = this

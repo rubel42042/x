@@ -17,9 +17,15 @@ enum class CheckFilter(val label: String) {
 }
 
 enum class CheckSpeed(val label: String, val delayMs: Long) {
-    FAST("Fast (0.5s)", 500L),
-    NORMAL("Normal (1.2s)", 1200L),
-    SAFE("Safe (2.5s)", 2500L),
+    TURBO("Turbo (0s)", 0L),
+    FAST("Fast (0.3s)", 300L),
+    SAFE("Safe (1.2s)", 1200L),
+}
+
+enum class ConcurrencyMode(val label: String, val workers: Int) {
+    SERIAL_1X("1x Serial", 1),
+    PARALLEL_3X("3x Parallel", 3),
+    PARALLEL_4X("4x Parallel", 4),
 }
 
 data class UsernameCheckItem(
@@ -44,16 +50,13 @@ object UsernameParser {
         if (token.isEmpty()) return null
 
         token = urlPrefixRegex.replace(token, "")
-        // Remove query params, fragments, and trailing path segments
         token = token.substringBefore('?').substringBefore('#').substringBefore('/')
         token = token.trim().trimStart('@')
 
-        // Strip trailing punctuation often pasted from lists
         token = token.trimEnd('.', ',', ';', ':', ')', ']', '>', '"', '\'')
             .trimStart('(', '[', '<', '"', '\'')
 
         if (token.isEmpty()) return null
-        // Ignore reserved X web routes if full URLs like x.com/home were pasted
         val lower = token.lowercase()
         if (lower in setOf("home", "explore", "notifications", "messages", "search", "settings", "i")) {
             return null

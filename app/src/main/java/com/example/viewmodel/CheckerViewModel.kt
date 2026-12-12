@@ -9,16 +9,24 @@ import com.example.checker.XAccountWebViewEngine
 import com.example.model.AccountStatus
 import com.example.model.CheckFilter
 import com.example.model.CheckSpeed
+import com.example.model.ConcurrencyMode
 import com.example.model.UsernameCheckItem
 import com.example.model.UsernameParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class CheckerUiState(
@@ -26,10 +34,10 @@ data class CheckerUiState(
     val items: List<UsernameCheckItem> = emptyList(),
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
-    val currentCheckingUsername: String? = null,
-    val currentCheckingIndex: Int? = null,
+    val checkingUsernames: List<String> = emptyList(),
     val selectedFilter: CheckFilter = CheckFilter.ALL,
-    val selectedSpeed: CheckSpeed = CheckSpeed.NORMAL,
+    val selectedSpeed: CheckSpeed = CheckSpeed.FAST,
+    val concurrencyMode: ConcurrencyMode = ConcurrencyMode.PARALLEL_4X,
     val showLiveMonitor: Boolean = false,
     val previewItem: UsernameCheckItem? = null,
     val statusBannerMessage: String? = null,
@@ -71,11 +79,19 @@ data class CheckerUiState(
 class CheckerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val httpChecker = XAccountHttpChecker()
+    private val queueClaimMutex = Mutex()
     private var _webEngine: XAccountWebViewEngine? = null
     private val _webEngineState = MutableStateFlow<XAccountWebViewEngine?>(null)
     val webEngineState: StateFlow<XAccountWebViewEngine?> = _webEngineState.asStateFlow()
 
-    fun getOrCreateWebEngine(): XAccountWebViewEngine {
+    suspend fun getOrCreateWebEngine(): XAccountWebViewEngine = withContext(Dispatchers.Main) {
+        _webEngine ?: XAccountWebViewEngine(getApplication()).also {
+            _webEngine = it
+            _webEngineState.value = it
+        }
+    }
+
+    fun getOrCreateWebEngineSync(): XAccountWebViewEngine {
         return _webEngine ?: XAccountWebViewEngine(getApplication()).also {
             _webEngine = it
             _webEngineState.value = it
@@ -85,7 +101,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(CheckerUiState())
     val uiState: StateFlow<CheckerUiState> = _uiState.asStateFlow()
 
-    private var serialCheckJob: Job? = null
+    private var batchJob: Job? = null
 
     fun onRawInputChanged(value: String) {
         _uiState.update { it.copy(rawInput = value) }
@@ -129,7 +145,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
             usernames = parsed,
             clearInput = false,
             startImmediately = startImmediately,
-            message = "Added ${parsed.size} username(s) to serial queue."
+            message = "Added ${parsed.size} username(s) to queue."
         )
     }
 
@@ -168,45 +184,22 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
         if (!_uiState.value.hasQueuedItems) return
 
         _uiState.update { it.copy(isRunning = true, isPaused = false) }
+        val workerCount = _uiState.value.concurrencyMode.workers.coerceIn(1, 4)
 
-        serialCheckJob = viewModelScope.launch {
+        batchJob = viewModelScope.launch {
             try {
-                while (true) {
-                    val nextItem = _uiState.value.items.firstOrNull {
-                        it.status == AccountStatus.QUEUED
-                    } ?: break
-
-                    updateItem(nextItem.id) {
-                        it.copy(
-                            status = AccountStatus.CHECKING,
-                            detail = "Checking x.com/${it.username}..."
-                        )
+                coroutineScope {
+                    val workers = (1..workerCount).map {
+                        async(Dispatchers.IO) {
+                            runWorkerLoop()
+                        }
                     }
-                    _uiState.update {
-                        it.copy(
-                            currentCheckingUsername = nextItem.username,
-                            currentCheckingIndex = nextItem.index,
-                        )
-                    }
-
-                    val probe = checkSingleUsername(nextItem.username)
-
-                    updateItem(nextItem.id) {
-                        it.copy(
-                            status = probe.status,
-                            detail = probe.detail,
-                            checkedAtMillis = System.currentTimeMillis(),
-                        )
-                    }
-
-                    val hasMore = _uiState.value.items.any { it.status == AccountStatus.QUEUED }
-                    if (hasMore) {
-                        delay(_uiState.value.selectedSpeed.delayMs)
-                    }
+                    workers.awaitAll()
                 }
             } catch (_: CancellationException) {
                 _uiState.update { state ->
                     state.copy(
+                        checkingUsernames = emptyList(),
                         items = state.items.map { item ->
                             if (item.status == AccountStatus.CHECKING) {
                                 item.copy(status = AccountStatus.QUEUED, detail = "Paused in queue")
@@ -220,31 +213,74 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update {
                     it.copy(
                         isRunning = false,
-                        currentCheckingUsername = null,
-                        currentCheckingIndex = null,
+                        checkingUsernames = emptyList(),
                     )
                 }
             }
         }
     }
 
-    private suspend fun checkSingleUsername(username: String): CheckProbeResult {
-        // When Live Web monitor is visible, drive the live WebView so the user watches x.com/username load
-        if (_uiState.value.showLiveMonitor) {
-            return getOrCreateWebEngine().checkAccount(username)
-        }
+    private suspend fun runWorkerLoop() {
+        while (true) {
+            val nextItem = claimNextQueuedItem() ?: break
 
+            val probe = checkSingleUsername(nextItem.username)
+
+            updateItem(nextItem.id) {
+                it.copy(
+                    status = probe.status,
+                    detail = probe.detail,
+                    checkedAtMillis = System.currentTimeMillis(),
+                )
+            }
+            _uiState.update { state ->
+                state.copy(checkingUsernames = state.checkingUsernames - nextItem.username)
+            }
+
+            val delayMs = _uiState.value.selectedSpeed.delayMs
+            if (delayMs > 0L && _uiState.value.hasQueuedItems) {
+                delay(delayMs)
+            }
+        }
+    }
+
+    private suspend fun claimNextQueuedItem(): UsernameCheckItem? = queueClaimMutex.withLock {
+        val next = _uiState.value.items.firstOrNull { it.status == AccountStatus.QUEUED }
+            ?: return@withLock null
+
+        _uiState.update { state ->
+            state.copy(
+                checkingUsernames = (state.checkingUsernames + next.username).distinct(),
+                items = state.items.map { item ->
+                    if (item.id == next.id) {
+                        item.copy(
+                            status = AccountStatus.CHECKING,
+                            detail = "Checking x.com/${item.username}..."
+                        )
+                    } else {
+                        item
+                    }
+                }
+            )
+        }
+        next
+    }
+
+    private suspend fun checkSingleUsername(username: String): CheckProbeResult {
         return when (val httpOutcome = httpChecker.checkAccount(username)) {
             is XAccountHttpChecker.HttpCheckOutcome.Definitive -> httpOutcome.result
             is XAccountHttpChecker.HttpCheckOutcome.NeedsWebViewFallback -> {
-                getOrCreateWebEngine().checkAccount(username)
+                getOrCreateWebEngine().checkAccount(
+                    username = username,
+                    takenHint = httpOutcome.takenConfirmed,
+                )
             }
         }
     }
 
     fun pauseQueue() {
-        serialCheckJob?.cancel()
-        serialCheckJob = null
+        batchJob?.cancel()
+        batchJob = null
         viewModelScope.launch {
             _webEngine?.stopCurrentLoad()
         }
@@ -252,8 +288,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
             state.copy(
                 isRunning = false,
                 isPaused = true,
-                currentCheckingUsername = null,
-                currentCheckingIndex = null,
+                checkingUsernames = emptyList(),
                 items = state.items.map { item ->
                     if (item.status == AccountStatus.CHECKING) {
                         item.copy(status = AccountStatus.QUEUED, detail = "Paused in queue")
@@ -300,16 +335,15 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearAll() {
-        serialCheckJob?.cancel()
-        serialCheckJob = null
+        batchJob?.cancel()
+        batchJob = null
         viewModelScope.launch { _webEngine?.stopCurrentLoad() }
         _uiState.update {
             it.copy(
                 items = emptyList(),
                 isRunning = false,
                 isPaused = false,
-                currentCheckingUsername = null,
-                currentCheckingIndex = null,
+                checkingUsernames = emptyList(),
                 selectedFilter = CheckFilter.ALL,
             )
         }
@@ -321,6 +355,10 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectSpeed(speed: CheckSpeed) {
         _uiState.update { it.copy(selectedSpeed = speed) }
+    }
+
+    fun selectConcurrency(mode: ConcurrencyMode) {
+        _uiState.update { it.copy(concurrencyMode = mode) }
     }
 
     fun toggleLiveMonitor() {
@@ -372,7 +410,7 @@ class CheckerViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
-        serialCheckJob?.cancel()
+        batchJob?.cancel()
         _webEngine?.destroy()
         _webEngine = null
     }
